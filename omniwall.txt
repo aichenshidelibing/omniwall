@@ -973,6 +973,14 @@ async function checkBan(request, env) {
   return { ok: true, ipHash };
 }
 
+function isBgAccessBanReason(reason) {
+  return /^bg_(token|cookie|signature)/.test(String(reason || ""));
+}
+
+async function clearBanByHash(db, ipHash) {
+  try { await db.prepare("DELETE FROM bans WHERE ip_hash = ?").bind(ipHash).run(); } catch (_) {}
+}
+
 async function checkWhitelist(db, ipHash, env) {
   try {
     const row = await db.prepare("SELECT 1 FROM whitelist WHERE ip_hash = ?").bind(ipHash).first();
@@ -2221,14 +2229,20 @@ async function renderFeedback(url, env, config) {
 async function handleBgImage(request, env, ctx, config) {
   const url = new URL(request.url);
   const wantInfo = url.searchParams.get("info") === "true";
-  // B1 fix: bg endpoint skips rate-limiting but MUST still check bans
-  const bgBan = await checkBan(request, env);
-  if (!bgBan.ok) {
-    if (wantInfo) return publicJsonResponse({ ok: false, error: "banned", reason: bgBan.ban?.reason || "ip_banned" }, 403);
-    return publicSecurityErrorResponse(request, config, "banned", { reason: bgBan.ban?.reason || "ip_banned", expiresAt: bgBan.ban?.expires_at || "" }, 403);
-  }
   const bgAccess = await verifyBgAccessToken(request, env, config);
   if (!bgAccess.ok) return await handleBgAccessViolation(request, env, ctx, config, bgAccess.reason, wantInfo);
+  // /api/bg 不走普通限速，但仍应尊重非 bg 触发的封禁。
+  // 旧版本会因正常首页 cookie/token 兼容问题误封，合法 bg_token 通过后自动清掉这类 bg_* 临时封禁。
+  const bgBan = await checkBan(request, env);
+  if (!bgBan.ok) {
+    const reason = bgBan.ban?.reason || "ip_banned";
+    if (isBgAccessBanReason(reason)) {
+      await clearBanByHash(env.DB, bgBan.ipHash);
+    } else {
+      if (wantInfo) return publicJsonResponse({ ok: false, error: "banned", reason }, 403);
+      return publicSecurityErrorResponse(request, config, "banned", { reason, expiresAt: bgBan.ban?.expires_at || "" }, 403);
+    }
+  }
   const params = {
     query: normalizeQuery(url.searchParams.get("query") || "wallpaper"),
     orientation: normalizeOrientation(url.searchParams.get("orientation")),
