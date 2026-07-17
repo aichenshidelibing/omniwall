@@ -1100,15 +1100,11 @@ async function handleRateLimitViolation(request, env, ctx, ipHash, window, confi
 }
 
 async function applyPublicSecurity(request, env, ctx, config) {
-  // Run ban check and rate-limit check concurrently — they were sequential before,
-  // adding a full extra DB round-trip to every public API call.
-  const [ban, rate] = await Promise.all([
-    checkBan(request, env),
-    checkRateLimit(request, env, config),
-  ]);
+  const ban = await checkBan(request, env);
   if (!ban.ok) {
     return publicSecurityErrorResponse(request, config, "banned", { reason: ban.ban?.reason || "ip_banned", expiresAt: ban.ban?.expires_at || "" }, 403, { "Access-Control-Allow-Origin": "*" });
   }
+  const rate = await checkRateLimit(request, env, config);
   if (!rate.ok) {
     return await handleRateLimitViolation(request, env, ctx, rate.ipHash, rate.window, config);
   }
@@ -1847,6 +1843,33 @@ async function updateFeedbackStatus(db, id, status, adminNote, env) {
   } catch (e) { return { ok: false, error: e.message }; }
 }
 
+function notificationDedupeKey(eventType, payload = {}) {
+  const ip = payload.ip || payload.ip_hash || "";
+  const reason = payload.reason || payload.source || payload.user || "";
+  return `notify_dedupe:${eventType}:${ip}:${reason}`.slice(0, 220);
+}
+
+async function shouldSendNotification(eventType, payload, env) {
+  const cooldowns = {
+    ip_banned: 1800,
+    quota_warning: 3600,
+    login_failed: 300,
+    feedback_received: 0,
+    test: 0,
+  };
+  const cooldown = cooldowns[eventType] ?? 600;
+  if (!cooldown) return { ok: true };
+  const key = notificationDedupeKey(eventType, payload || {});
+  const now = Math.floor(Date.now() / 1000);
+  try {
+    const row = await env.DB.prepare("SELECT value FROM config WHERE key = ?").bind(key).first();
+    const last = parseInt(row?.value || "0", 10) || 0;
+    if (last && now - last < cooldown) return { ok: false, key, remaining: cooldown - (now - last) };
+    await env.DB.prepare("INSERT OR REPLACE INTO config (key, value, updated_at) VALUES (?, ?, datetime('now'))").bind(key, String(now)).run();
+  } catch (_) {}
+  return { ok: true, key };
+}
+
 async function sendNotification(eventType, payload, env) {
   const titles = {
     daily_url_changed: "🔑 管理地址已更新",
@@ -1858,6 +1881,11 @@ async function sendNotification(eventType, payload, env) {
     feedback_received: "💬 收到新反馈",
     test: "🧪 通知测试",
   };
+  const dedupe = await shouldSendNotification(eventType, payload, env);
+  if (!dedupe.ok) {
+    await appendNotificationHistory(env.DB, eventType, { ...(payload || {}), deduped: true, cooldownRemaining: dedupe.remaining }, "deduped", env);
+    return;
+  }
   const title = titles[eventType] || "图床通知";
   const message = Object.entries(payload || {}).map(([k, v]) => `${k}: ${v}`).join("\n");
   const configs = await Promise.all(["telegram", "feishu", "dingtalk", "email"].map(async channel => ({
@@ -2018,7 +2046,7 @@ async function verifyBgAccessToken(request, env, config) {
   const parts = token.split(".");
   if (parts.length !== 4 || parts[0] !== "v1") return { ok: false, reason: "bg_token_invalid", ban: true };
   const [, expRaw, nonce, sig] = parts;
-  if (!sessionId) return { ok: false, reason: "bg_cookie_missing", ban: true };
+  if (!sessionId) return { ok: false, reason: "bg_cookie_missing", ban: false };
   const exp = parseInt(expRaw, 10);
   if (!exp || !nonce || !sig) return { ok: false, reason: "bg_token_invalid", ban: true };
   const payload = `v1:${exp}:${nonce}:${sessionId}`;
@@ -2034,11 +2062,11 @@ function isCrossSiteImageRequest(request) {
   return site === "cross-site" && dest === "image";
 }
 
-async function handleBgAccessViolation(request, env, ctx, config, reason, wantInfo) {
+async function handleBgAccessViolation(request, env, ctx, config, reason, wantInfo, canBan = true) {
   const cfg = { ...DEFAULT_BG_ACCESS, ...(config.bgAccess || {}) };
   const ipHash = await hashIdentifier(getClientIp(request), env.ADMIN_PASSWORD || "fallback");
   const whitelisted = await checkWhitelist(env.DB, ipHash, env);
-  const shouldBan = !whitelisted && reason !== "bg_token_expired" && (cfg.strictHotlinkBan || !isCrossSiteImageRequest(request));
+  const shouldBan = canBan && !whitelisted && reason !== "bg_token_expired" && reason !== "bg_cookie_missing" && (cfg.strictHotlinkBan || !isCrossSiteImageRequest(request));
   let banSeconds = 0;
   let expiresAt = "";
   if (shouldBan) {
@@ -2272,7 +2300,7 @@ async function handleBgImage(request, env, ctx, config) {
   const url = new URL(request.url);
   const wantInfo = url.searchParams.get("info") === "true";
   const bgAccess = await verifyBgAccessToken(request, env, config);
-  if (!bgAccess.ok) return await handleBgAccessViolation(request, env, ctx, config, bgAccess.reason, wantInfo);
+  if (!bgAccess.ok) return await handleBgAccessViolation(request, env, ctx, config, bgAccess.reason, wantInfo, bgAccess.ban !== false);
   // /api/bg 不走普通限速，但仍应尊重非 bg 触发的封禁。
   // 旧版本会因正常首页 cookie/token 兼容问题误封，合法 bg_token 通过后自动清掉这类 bg_* 临时封禁。
   const bgBan = await checkBan(request, env);
@@ -2622,10 +2650,14 @@ async function renderNotifications(env, token, session, csrf, config, flash, req
   const dingtalk = await getEncryptedJson(env.DB, "notify:dingtalk", env.ADMIN_PASSWORD, {}, env);
   const email = await getEncryptedJson(env.DB, "notify:email", env.ADMIN_PASSWORD, {}, env);
   const history = await getNotificationHistory(env.DB, 30, env);
-  const historyRows = history.map(item => `<tr><td>${escapeHtml(item.ts)}</td><td>${escapeHtml(item.eventType)}</td><td>${escapeHtml(item.status)}</td><td>${escapeHtml(JSON.stringify(item.payload || {}).slice(0, 160))}</td></tr>`).join("");
+  const statusBadge = (status) => {
+    const color = status === "sent" ? "#22c55e" : status === "deduped" ? "#38bdf8" : status === "skipped" ? "#94a3b8" : "#f59e0b";
+    return `<span style="display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;background:${color}22;color:${color};font-size:12px;font-weight:700">● ${escapeHtml(status)}</span>`;
+  };
+  const historyRows = history.map(item => `<tr><td>${escapeHtml(item.ts)}</td><td>${escapeHtml(item.eventType)}</td><td>${statusBadge(item.status)}</td><td>${escapeHtml(JSON.stringify(item.payload || {}).slice(0, 180))}</td></tr>`).join("");
   const checked = v => v ? "checked" : "";
   const selected = (a, b) => a === b ? "selected" : "";
-  const body = `<form class="card" method="POST" action="/${escapeAttr(token)}/api/notifications/save${lang === "en" ? "?lang=en" : ""}"><input type="hidden" name="csrf" value="${escapeAttr(csrf)}"><h2>${l("telegram")}</h2><label style="display:flex;align-items:center;gap:10px;cursor:pointer"><input type="checkbox" name="telegram_enabled" style="width:auto;margin:0" ${checked(telegram.enabled)}> ${l("enabled")}</label><label>${l("botToken")}</label><input name="telegram_botToken" value="${escapeAttr(telegram.botToken || "")}" placeholder="1234567890:ABCDEF..."><label>${l("chatId")}</label><input name="telegram_chatId" value="${escapeAttr(telegram.chatId || "")}" placeholder="123456789"><h2>${l("feishu")}</h2><label style="display:flex;align-items:center;gap:10px;cursor:pointer"><input type="checkbox" name="feishu_enabled" style="width:auto;margin:0" ${checked(feishu.enabled)}> ${l("enabled")}</label><label>${l("webhookUrl")}</label><input name="feishu_webhookUrl" value="${escapeAttr(feishu.webhookUrl || "")}" placeholder="https://open.feishu.cn/..."><h2>${l("dingtalk")}</h2><label style="display:flex;align-items:center;gap:10px;cursor:pointer"><input type="checkbox" name="dingtalk_enabled" style="width:auto;margin:0" ${checked(dingtalk.enabled)}> ${l("enabled")}</label><label>${l("webhookUrl")}</label><input name="dingtalk_webhookUrl" value="${escapeAttr(dingtalk.webhookUrl || "")}" placeholder="https://oapi.dingtalk.com/..."><label>${l("secret")}</label><input name="dingtalk_secret" value="${escapeAttr(dingtalk.secret || "")}" placeholder="SECxxxx..."><h2>${l("email")}</h2><label style="display:flex;align-items:center;gap:10px;cursor:pointer"><input type="checkbox" name="email_enabled" style="width:auto;margin:0" ${checked(email.enabled)}> ${l("enabled")}</label><label>${l("provider")}</label><select name="email_provider"><option value="resend" ${selected(email.provider, "resend")}>Resend</option><option value="sendgrid" ${selected(email.provider, "sendgrid")}>SendGrid</option><option value="webhook" ${selected(email.provider, "webhook")}>${lang === "en" ? "Custom Webhook" : "自定义 Webhook"}</option></select><label>${l("apiKey")}</label><input name="email_apiKey" value="${escapeAttr(email.apiKey || "")}" placeholder="re_xxx / SG.xxx"><label>${l("from")}</label><input name="email_from" value="${escapeAttr(email.from || "")}" placeholder="noreply@example.com"><label>${l("to")}</label><input name="email_to" value="${escapeAttr(email.to || "")}" placeholder="admin@example.com"><label>Webhook URL（provider=webhook）</label><input name="email_webhookUrl" value="${escapeAttr(email.webhookUrl || "")}" placeholder="https://example.com/webhook"><div style="display:flex;gap:12px;margin-top:8px;flex-wrap:wrap"><button>${l("saveNotifyConfig")}</button></div></form><form class="card" method="POST" action="/${escapeAttr(token)}/api/notifications/test${lang === "en" ? "?lang=en" : ""}"><input type="hidden" name="csrf" value="${escapeAttr(csrf)}"><h2>${l("sendTest")}</h2><p class="muted" style="margin-bottom:16px">${lang === "en" ? "Send a test notification to all enabled channels." : "向所有已启用的渠道发送一条测试通知。"}</p><button>${l("sendTest")}</button></form><div class="card"><h2>${l("notifyHistory")}</h2><table><tr><th>${l("time")}</th><th>${l("event")}</th><th>${l("status")}</th><th>${l("content")}</th></tr>${historyRows || `<tr><td colspan="4" class="muted">${l("noHistory")}</td></tr>`}</table></div>`;
+  const body = `<form class="card" method="POST" action="/${escapeAttr(token)}/api/notifications/save${lang === "en" ? "?lang=en" : ""}"><input type="hidden" name="csrf" value="${escapeAttr(csrf)}"><h2>${l("telegram")}</h2><label style="display:flex;align-items:center;gap:10px;cursor:pointer"><input type="checkbox" name="telegram_enabled" style="width:auto;margin:0" ${checked(telegram.enabled)}> ${l("enabled")}</label><label>${l("botToken")}</label><input name="telegram_botToken" value="${escapeAttr(telegram.botToken || "")}" placeholder="1234567890:ABCDEF..."><label>${l("chatId")}</label><input name="telegram_chatId" value="${escapeAttr(telegram.chatId || "")}" placeholder="123456789"><h2>${l("feishu")}</h2><label style="display:flex;align-items:center;gap:10px;cursor:pointer"><input type="checkbox" name="feishu_enabled" style="width:auto;margin:0" ${checked(feishu.enabled)}> ${l("enabled")}</label><label>${l("webhookUrl")}</label><input name="feishu_webhookUrl" value="${escapeAttr(feishu.webhookUrl || "")}" placeholder="https://open.feishu.cn/..."><h2>${l("dingtalk")}</h2><label style="display:flex;align-items:center;gap:10px;cursor:pointer"><input type="checkbox" name="dingtalk_enabled" style="width:auto;margin:0" ${checked(dingtalk.enabled)}> ${l("enabled")}</label><label>${l("webhookUrl")}</label><input name="dingtalk_webhookUrl" value="${escapeAttr(dingtalk.webhookUrl || "")}" placeholder="https://oapi.dingtalk.com/..."><label>${l("secret")}</label><input name="dingtalk_secret" value="${escapeAttr(dingtalk.secret || "")}" placeholder="SECxxxx..."><h2>${l("email")}</h2><label style="display:flex;align-items:center;gap:10px;cursor:pointer"><input type="checkbox" name="email_enabled" style="width:auto;margin:0" ${checked(email.enabled)}> ${l("enabled")}</label><label>${l("provider")}</label><select name="email_provider"><option value="resend" ${selected(email.provider, "resend")}>Resend</option><option value="sendgrid" ${selected(email.provider, "sendgrid")}>SendGrid</option><option value="webhook" ${selected(email.provider, "webhook")}>${lang === "en" ? "Custom Webhook" : "自定义 Webhook"}</option></select><label>${l("apiKey")}</label><input name="email_apiKey" value="${escapeAttr(email.apiKey || "")}" placeholder="re_xxx / SG.xxx"><label>${l("from")}</label><input name="email_from" value="${escapeAttr(email.from || "")}" placeholder="noreply@example.com"><label>${l("to")}</label><input name="email_to" value="${escapeAttr(email.to || "")}" placeholder="admin@example.com"><label>Webhook URL（provider=webhook）</label><input name="email_webhookUrl" value="${escapeAttr(email.webhookUrl || "")}" placeholder="https://example.com/webhook"><div style="display:flex;gap:12px;margin-top:8px;flex-wrap:wrap"><button>${l("saveNotifyConfig")}</button></div></form><form class="card" method="POST" action="/${escapeAttr(token)}/api/notifications/test${lang === "en" ? "?lang=en" : ""}"><input type="hidden" name="csrf" value="${escapeAttr(csrf)}"><h2>${l("sendTest")}</h2><p class="muted" style="margin-bottom:16px">${lang === "en" ? "Send a test notification to all enabled channels." : "向所有已启用的渠道发送一条测试通知。"}</p><button>${l("sendTest")}</button></form><div class="card"><h2>${l("notifyHistory")}</h2><p class="muted" style="font-size:13px;margin:0 0 12px">${lang === "en" ? "Duplicate noisy events are cooled down automatically. Status deduped means the event was recorded but not sent again." : "重复噪音事件会自动冷却去重。状态 deduped 表示事件已记录，但没有再次发送到消息渠道。"}</p><table><tr><th>${l("time")}</th><th>${l("event")}</th><th>${l("status")}</th><th>${l("content")}</th></tr>${historyRows || `<tr><td colspan="4" class="muted">${l("noHistory")}</td></tr>`}</table></div>`;
   return renderAdminLayout({ token, active: "notifications", title: l("notifications"), body, csrfToken: csrf, flash, favicon: env.SITE_FAVICON, lang, request });
 }
 
