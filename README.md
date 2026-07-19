@@ -339,6 +339,18 @@ Telegram Bot 可选命令：
 | `/reset 123456` | 通过 TOTP 重置管理入口 |
 | `/help` / `/start` | 显示帮助 |
 
+通知安全与后台入口：
+
+- 后台地址变化通知会向所有已启用渠道发送最新 `path`、`admin_url` 和过期时间；Cron 场景建议配置 `PUBLIC_BASE_URL`（或 `SITE_URL` / `APP_URL`），这样飞书、钉钉、Email 也能收到完整后台链接。
+- 飞书 / Lark 机器人支持可选 Secret 加签：填写 Webhook URL 和 Secret 后，发送时会自动加入 `timestamp` 和 `sign`。
+- 钉钉机器人支持可选 Secret 加签：填写 Webhook URL 和 `SEC...` Secret 后，发送时会自动在 URL 中追加 `timestamp` 和 `sign`。
+- 通知配置页提供渠道能力矩阵，可查看启用状态、出站通知、加签/密钥、Bot 命令能力和订阅事件数量，并支持单独测试某个渠道。
+- 每个渠道可独立选择订阅事件；测试通知不受订阅限制，便于排查配置。
+- Token、Webhook URL、API Key 和 Secret 保存后不会在后台页面回显；留空保存会保留旧值，可勾选“清空已保存的值”清除。
+- 飞书 Webhook 仅接受 `https://*.feishu.cn/open-apis/bot/v2/hook/...` 或 `https://*.larksuite.com/open-apis/bot/v2/hook/...`；钉钉 Webhook 仅接受 `https://oapi.dingtalk.com/robot/send...`。
+- 钉钉、飞书的关键词和 IP 白名单仍在各自平台机器人设置里配置；Cloudflare Workers 出站 IP 可能不适合固定 IP 白名单，推荐优先使用加签。
+- 临时网络错误、HTTP 429 和 5xx 会自动进行小次数重试；Token、签名、关键词等平台返回的永久错误不会盲目重试。
+
 ---
 
 ## Cron Triggers

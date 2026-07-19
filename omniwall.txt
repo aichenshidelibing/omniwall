@@ -20,6 +20,17 @@ const LANG_COOKIE = "omniwall_lang";
 const SESSION_TTL_SECONDS = 86400;
 const ALLOWED_ORIENTATIONS = ["landscape", "portrait", "squarish"];
 const SOURCES = ["unsplash", "pexels", "pixabay", "bing"];
+const NOTIFICATION_EVENTS = [
+  ["daily_url_changed", "后台地址变更", "Admin URL changed"],
+  ["login_success", "管理员登录成功", "Admin login success"],
+  ["login_failed", "管理员登录失败", "Admin login failed"],
+  ["ip_banned", "IP 被封禁", "IP banned"],
+  ["quota_warning", "API 配额告警", "API quota warning"],
+  ["totp_enabled", "TOTP 启用", "TOTP enabled"],
+  ["feedback_received", "收到用户反馈", "Feedback received"],
+  ["test", "测试通知", "Test notification"],
+];
+const NOTIFICATION_CHANNELS = ["telegram", "feishu", "dingtalk", "email"];
 
 const I18N = {
   zh: {
@@ -540,6 +551,51 @@ function safeUrl(value, fallback = "") {
     if (["http:", "https:"].includes(parsed.protocol)) return raw;
   } catch (_) {}
   return fallback;
+}
+
+function validateNotificationWebhookUrl(channel, value) {
+  const raw = String(value || "").trim();
+  if (!raw) return "";
+  try {
+    const parsed = new URL(raw);
+    const host = parsed.hostname.toLowerCase();
+    if (channel === "feishu") {
+      if (parsed.protocol !== "https:") return "";
+      if (!(host.endsWith("feishu.cn") || host.endsWith("larksuite.com"))) return "";
+      if (!parsed.pathname.includes("/open-apis/bot/v2/hook/")) return "";
+      return parsed.toString();
+    }
+    if (channel === "dingtalk") {
+      if (parsed.protocol !== "https:") return "";
+      if (host !== "oapi.dingtalk.com") return "";
+      if (!parsed.pathname.includes("/robot/send")) return "";
+      return parsed.toString();
+    }
+    if (channel === "webhook") {
+      if (!["http:", "https:"].includes(parsed.protocol)) return "";
+      return parsed.toString();
+    }
+    if (!["http:", "https:"].includes(parsed.protocol)) return "";
+    return parsed.toString();
+  } catch (_) {
+    return "";
+  }
+}
+
+function keepOrUpdateSecret(form, name, current = "") {
+  if (form.get(`${name}_clear`) === "on") return "";
+  const next = String(form.get(name) || "").trim();
+  return next || String(current || "");
+}
+
+function keepOrUpdateUrl(form, name, current = "", channel = "") {
+  if (form.get(`${name}_clear`) === "on") return "";
+  const next = validateNotificationWebhookUrl(channel, form.get(name));
+  return next || String(current || "");
+}
+
+function readCheckedValues(form, name) {
+  return Array.from(new Set(form.getAll(name).map(v => String(v || "").trim()).filter(Boolean)));
 }
 
 function securityHeaders(extra = {}) {
@@ -1640,8 +1696,60 @@ async function setEncryptedJson(store, key, value, password, env) {
   } catch (_) {}
 }
 
+async function readNotifyJson(response) {
+  try {
+    const text = await response.text();
+    if (!text) return null;
+    return JSON.parse(text);
+  } catch (_) {
+    return null;
+  }
+}
+
+function notifyPlatformError(channel, data) {
+  if (!data || typeof data !== "object") return "";
+  if (channel === "telegram" && data.ok === false) return data.description || "Telegram API rejected the request";
+  if (channel === "dingtalk" && data.errcode !== undefined && Number(data.errcode) !== 0) return data.errmsg || `DingTalk errcode ${data.errcode}`;
+  if (channel === "feishu") {
+    const code = data.code ?? data.StatusCode ?? data.status_code;
+    if (code !== undefined && Number(code) !== 0) return data.msg || data.message || data.StatusMessage || `Feishu code ${code}`;
+  }
+  return "";
+}
+
 async function assertNotifyOk(response, channel) {
+  const data = await readNotifyJson(response);
   if (!response.ok) throw new Error(`${channel} notification failed: HTTP ${response.status}`);
+  const platformError = notifyPlatformError(channel, data);
+  if (platformError) throw new Error(`${channel} notification failed: ${platformError}`);
+}
+
+function signedWebhookUrl(webhookUrl, params) {
+  try {
+    const url = new URL(webhookUrl);
+    for (const [key, value] of Object.entries(params)) url.searchParams.set(key, String(value));
+    return url.toString();
+  } catch (_) {
+    const query = Object.entries(params).map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`).join("&");
+    return `${webhookUrl}${String(webhookUrl).includes("?") ? "&" : "?"}${query}`;
+  }
+}
+
+async function createDingTalkWebhookUrl(webhookUrl, secret) {
+  if (!secret) return webhookUrl;
+  const timestamp = Date.now();
+  const sign = bytesToBase64(await hmacSha256(secret, `${timestamp}\n${secret}`));
+  return signedWebhookUrl(webhookUrl, { timestamp, sign });
+}
+
+async function createFeishuPayload(config, title, message) {
+  const payload = { msg_type: "text", content: { text: `${title}\n${message}` } };
+  if (config.secret) {
+    const timestamp = String(Math.floor(Date.now() / 1000));
+    payload.timestamp = timestamp;
+    payload.sign = bytesToBase64(await hmacSha256(`${timestamp}\n${config.secret}`, ""));
+  }
+  return payload;
 }
 
 async function sendTelegram(config, title, message) {
@@ -1659,20 +1767,14 @@ async function sendFeishu(config, title, message) {
   const response = await fetch(config.webhookUrl, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ msg_type: "text", content: { text: `${title}\n${message}` } }),
+    body: JSON.stringify(await createFeishuPayload(config, title, message)),
   });
   await assertNotifyOk(response, "feishu");
 }
 
 async function sendDingTalk(config, title, message) {
   if (!config.webhookUrl) return;
-  let url = config.webhookUrl;
-  if (config.secret) {
-    const timestamp = Date.now();
-    const sign = encodeURIComponent(bytesToBase64(await hmacSha256(config.secret, `${timestamp}\n${config.secret}`)));
-    url += `${url.includes("?") ? "&" : "?"}timestamp=${timestamp}&sign=${sign}`;
-  }
-  const response = await fetch(url, {
+  const response = await fetch(await createDingTalkWebhookUrl(config.webhookUrl, config.secret), {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ msgtype: "text", text: { content: `${title}\n${message}` } }),
@@ -1870,7 +1972,33 @@ async function shouldSendNotification(eventType, payload, env) {
   return { ok: true, key };
 }
 
-async function sendNotification(eventType, payload, env) {
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function isRetryableNotifyError(error) {
+  const message = String(error?.message || error || "");
+  return /HTTP\s+(429|5\d\d)\b|fetch failed|network|timeout|temporarily unavailable/i.test(message);
+}
+
+async function sendWithRetry(channel, fn, attempts = 3) {
+  let lastError = null;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      return await fn();
+    } catch (error) {
+      lastError = error;
+      if (i < attempts - 1 && isRetryableNotifyError(error)) {
+        await sleep(200 * (2 ** i));
+        continue;
+      }
+      throw error;
+    }
+  }
+  throw lastError || new Error(`${channel} notification failed`);
+}
+
+async function sendNotification(eventType, payload, env, options = {}) {
   const titles = {
     daily_url_changed: "🔑 管理地址已更新",
     login_success: "✅ 管理员登录成功",
@@ -1888,17 +2016,21 @@ async function sendNotification(eventType, payload, env) {
   }
   const title = titles[eventType] || "图床通知";
   const message = Object.entries(payload || {}).map(([k, v]) => `${k}: ${v}`).join("\n");
+  const targetChannels = Array.isArray(options.channels) && options.channels.length ? new Set(options.channels) : null;
+  const bypassSubscription = eventType === "test" || options.force === true;
   const configs = await Promise.all(["telegram", "feishu", "dingtalk", "email"].map(async channel => ({
     channel,
     config: await getEncryptedJson(env.DB, `notify:${channel}`, env.ADMIN_PASSWORD, {}, env),
   })));
   const tasks = [];
   for (const { channel, config } of configs) {
+    if (targetChannels && !targetChannels.has(channel)) continue;
     if (!config.enabled) continue;
-    if (channel === "telegram") tasks.push(sendTelegram(config, title, message));
-    if (channel === "feishu") tasks.push(sendFeishu(config, title, message));
-    if (channel === "dingtalk") tasks.push(sendDingTalk(config, title, message));
-    if (channel === "email") tasks.push(sendEmail(config, title, message));
+    if (!bypassSubscription && Array.isArray(config.events) && !config.events.includes(eventType)) continue;
+    if (channel === "telegram") tasks.push(sendWithRetry(channel, () => sendTelegram(config, title, message)));
+    if (channel === "feishu") tasks.push(sendWithRetry(channel, () => sendFeishu(config, title, message)));
+    if (channel === "dingtalk") tasks.push(sendWithRetry(channel, () => sendDingTalk(config, title, message)));
+    if (channel === "email") tasks.push(sendWithRetry(channel, () => sendEmail(config, title, message)));
   }
   const results = await Promise.allSettled(tasks);
   const failed = results.filter(result => result.status === "rejected");
@@ -1918,7 +2050,27 @@ async function getAdminUsername(store, env) {
   return env.ADMIN_USERNAME || "admin";
 }
 
-async function getDailyAdminPath(store, env, ctx) {
+function getPublicOrigin(request, env) {
+  if (request?.url) return new URL(request.url).origin;
+  return safeUrl(env.PUBLIC_BASE_URL || env.SITE_URL || env.APP_URL || "", "").replace(/\/+$/g, "");
+}
+
+function tomorrowCstDateText() {
+  return new Date(Date.now() + 8 * 60 * 60 * 1000 + 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+}
+
+function buildAdminUrl(origin, path) {
+  return origin ? `${origin}/${path}/dashboard` : `/${path}/dashboard`;
+}
+
+function buildAdminPathPayload(path, date, request, env) {
+  const origin = getPublicOrigin(request, env);
+  const payload = { path, date, admin_url: buildAdminUrl(origin, path), expires_at: `${tomorrowCstDateText()} 00:00 CST` };
+  if (!origin) payload.note = "Set PUBLIC_BASE_URL to include an absolute admin_url in scheduled notifications.";
+  return payload;
+}
+
+async function getDailyAdminPath(store, env, ctx, request = null) {
   const username = await getAdminUsername(store, env);
   const today = todayUtc8();
   let firstDone, savedDate, savedPath;
@@ -1941,11 +2093,11 @@ async function getDailyAdminPath(store, env, ctx) {
     env.DB.prepare("INSERT OR REPLACE INTO admin_config (key, value, updated_at) VALUES (?, ?, datetime('now'))").bind(KV.CONFIG_DAILY_PATH, next).run(),
     env.DB.prepare("INSERT OR REPLACE INTO admin_config (key, value, updated_at) VALUES (?, ?, datetime('now'))").bind(KV.CONFIG_DAILY_PATH_DATE, today).run(),
   ]);
-  if (ctx) ctx.waitUntil(sendNotification("daily_url_changed", { path: next, date: today }, env));
+  if (ctx) ctx.waitUntil(sendNotification("daily_url_changed", buildAdminPathPayload(next, today, request, env), env));
   return next;
 }
 
-async function rotateAdminPathAfterFirstLogin(store, env, ctx) {
+async function rotateAdminPathAfterFirstLogin(store, env, ctx, request = null) {
   const today = todayUtc8();
   const next = randomString(12);
   await Promise.all([
@@ -1953,7 +2105,7 @@ async function rotateAdminPathAfterFirstLogin(store, env, ctx) {
     env.DB.prepare("INSERT OR REPLACE INTO admin_config (key, value, updated_at) VALUES (?, ?, datetime('now'))").bind(KV.CONFIG_DAILY_PATH, next).run(),
     env.DB.prepare("INSERT OR REPLACE INTO admin_config (key, value, updated_at) VALUES (?, ?, datetime('now'))").bind(KV.CONFIG_DAILY_PATH_DATE, today).run(),
   ]);
-  if (ctx) ctx.waitUntil(sendNotification("daily_url_changed", { path: next, date: today }, env));
+  if (ctx) ctx.waitUntil(sendNotification("daily_url_changed", buildAdminPathPayload(next, today, request, env), env));
   return next;
 }
 
@@ -2099,7 +2251,7 @@ function clearSessionCookieHeader() {
 }
 
 async function requireAdmin(request, env, ctx, token) {
-  const daily = await getDailyAdminPath(env.DB, env, ctx);
+  const daily = await getDailyAdminPath(env.DB, env, ctx, request);
   if (token !== daily) return { ok: false, status: 403, daily };
   const session = await verifySession(parseCookies(request)[SESSION_COOKIE], env.ADMIN_PASSWORD);
   if (!session) return { ok: false, status: 401, daily };
@@ -2479,7 +2631,7 @@ function renderAdminLayout({ token, active, title, body, csrfToken, flash, favic
 }
 
 async function renderLogin(request, env, ctx, token, message = "", config = {}) {
-  const daily = await getDailyAdminPath(env.DB, env, ctx);
+  const daily = await getDailyAdminPath(env.DB, env, ctx, request);
   if (token !== daily) return renderAdminErrorPage({ request, token, status: 403, title: "后台入口已过期", message: "这个管理入口已经过期或无效。", detail: "请通过 Telegram Bot 发送 /admin 命令获取今日有效入口。", actionText: "返回首页", actionHref: "/" });
   const username = await getAdminUsername(env.DB, env);
   const totpState = await getTotpState(env.DB, env.ADMIN_PASSWORD, env);
@@ -2501,7 +2653,7 @@ async function renderLogin(request, env, ctx, token, message = "", config = {}) 
 }
 
 async function handleAuth(request, env, ctx, token, config = {}) {
-  const daily = await getDailyAdminPath(env.DB, env, ctx);
+  const daily = await getDailyAdminPath(env.DB, env, ctx, request);
   if (token !== daily) return renderAdminErrorPage({ request, token, status: 403, title: "后台入口已过期", message: "这个管理入口已经过期或无效。", detail: "请通过 Telegram Bot 发送 /admin 命令获取今日有效入口。", actionText: "返回首页", actionHref: "/" });
   const form = await request.formData();
   const username = String(form.get("username") || "");
@@ -2528,7 +2680,7 @@ async function handleAuth(request, env, ctx, token, config = {}) {
   }
   let firstDone = null;
   try { const r = await env.DB.prepare("SELECT value FROM admin_config WHERE key = ?").bind(KV.CONFIG_FIRST_LOGIN_DONE).first(); firstDone = r ? r.value : null; } catch (_) {}
-  const nextPath = firstDone ? daily : await rotateAdminPathAfterFirstLogin(env.DB, env, ctx);
+  const nextPath = firstDone ? daily : await rotateAdminPathAfterFirstLogin(env.DB, env, ctx, request);
   const exp = Math.floor(Date.now() / 1000) + SESSION_TTL_SECONDS;
   const session = { sub: expectedUser, iat: Math.floor(Date.now() / 1000), exp, nonce: randomString(18) };
   const sessionToken = await signSession(session, env.ADMIN_PASSWORD);
@@ -2645,10 +2797,13 @@ async function renderUpdates(env, token, session, csrf, config, flash, request) 
 async function renderNotifications(env, token, session, csrf, config, flash, request) {
   const lang = getLang(request);
   const l = (k) => _(k, lang);
-  const telegram = await getEncryptedJson(env.DB, "notify:telegram", env.ADMIN_PASSWORD, {}, env);
-  const feishu = await getEncryptedJson(env.DB, "notify:feishu", env.ADMIN_PASSWORD, {}, env);
-  const dingtalk = await getEncryptedJson(env.DB, "notify:dingtalk", env.ADMIN_PASSWORD, {}, env);
-  const email = await getEncryptedJson(env.DB, "notify:email", env.ADMIN_PASSWORD, {}, env);
+  const configsByChannel = {
+    telegram: await getEncryptedJson(env.DB, "notify:telegram", env.ADMIN_PASSWORD, {}, env),
+    feishu: await getEncryptedJson(env.DB, "notify:feishu", env.ADMIN_PASSWORD, {}, env),
+    dingtalk: await getEncryptedJson(env.DB, "notify:dingtalk", env.ADMIN_PASSWORD, {}, env),
+    email: await getEncryptedJson(env.DB, "notify:email", env.ADMIN_PASSWORD, {}, env),
+  };
+  const { telegram, feishu, dingtalk, email } = configsByChannel;
   const history = await getNotificationHistory(env.DB, 30, env);
   const statusBadge = (status) => {
     const color = status === "sent" ? "#22c55e" : status === "deduped" ? "#38bdf8" : status === "skipped" ? "#94a3b8" : "#f59e0b";
@@ -2657,7 +2812,22 @@ async function renderNotifications(env, token, session, csrf, config, flash, req
   const historyRows = history.map(item => `<tr><td>${escapeHtml(item.ts)}</td><td>${escapeHtml(item.eventType)}</td><td>${statusBadge(item.status)}</td><td>${escapeHtml(JSON.stringify(item.payload || {}).slice(0, 180))}</td></tr>`).join("");
   const checked = v => v ? "checked" : "";
   const selected = (a, b) => a === b ? "selected" : "";
-  const body = `<form class="card" method="POST" action="/${escapeAttr(token)}/api/notifications/save${lang === "en" ? "?lang=en" : ""}"><input type="hidden" name="csrf" value="${escapeAttr(csrf)}"><h2>${l("telegram")}</h2><label style="display:flex;align-items:center;gap:10px;cursor:pointer"><input type="checkbox" name="telegram_enabled" style="width:auto;margin:0" ${checked(telegram.enabled)}> ${l("enabled")}</label><label>${l("botToken")}</label><input name="telegram_botToken" value="${escapeAttr(telegram.botToken || "")}" placeholder="1234567890:ABCDEF..."><label>${l("chatId")}</label><input name="telegram_chatId" value="${escapeAttr(telegram.chatId || "")}" placeholder="123456789"><h2>${l("feishu")}</h2><label style="display:flex;align-items:center;gap:10px;cursor:pointer"><input type="checkbox" name="feishu_enabled" style="width:auto;margin:0" ${checked(feishu.enabled)}> ${l("enabled")}</label><label>${l("webhookUrl")}</label><input name="feishu_webhookUrl" value="${escapeAttr(feishu.webhookUrl || "")}" placeholder="https://open.feishu.cn/..."><h2>${l("dingtalk")}</h2><label style="display:flex;align-items:center;gap:10px;cursor:pointer"><input type="checkbox" name="dingtalk_enabled" style="width:auto;margin:0" ${checked(dingtalk.enabled)}> ${l("enabled")}</label><label>${l("webhookUrl")}</label><input name="dingtalk_webhookUrl" value="${escapeAttr(dingtalk.webhookUrl || "")}" placeholder="https://oapi.dingtalk.com/..."><label>${l("secret")}</label><input name="dingtalk_secret" value="${escapeAttr(dingtalk.secret || "")}" placeholder="SECxxxx..."><h2>${l("email")}</h2><label style="display:flex;align-items:center;gap:10px;cursor:pointer"><input type="checkbox" name="email_enabled" style="width:auto;margin:0" ${checked(email.enabled)}> ${l("enabled")}</label><label>${l("provider")}</label><select name="email_provider"><option value="resend" ${selected(email.provider, "resend")}>Resend</option><option value="sendgrid" ${selected(email.provider, "sendgrid")}>SendGrid</option><option value="webhook" ${selected(email.provider, "webhook")}>${lang === "en" ? "Custom Webhook" : "自定义 Webhook"}</option></select><label>${l("apiKey")}</label><input name="email_apiKey" value="${escapeAttr(email.apiKey || "")}" placeholder="re_xxx / SG.xxx"><label>${l("from")}</label><input name="email_from" value="${escapeAttr(email.from || "")}" placeholder="noreply@example.com"><label>${l("to")}</label><input name="email_to" value="${escapeAttr(email.to || "")}" placeholder="admin@example.com"><label>Webhook URL（provider=webhook）</label><input name="email_webhookUrl" value="${escapeAttr(email.webhookUrl || "")}" placeholder="https://example.com/webhook"><div style="display:flex;gap:12px;margin-top:8px;flex-wrap:wrap"><button>${l("saveNotifyConfig")}</button></div></form><form class="card" method="POST" action="/${escapeAttr(token)}/api/notifications/test${lang === "en" ? "?lang=en" : ""}"><input type="hidden" name="csrf" value="${escapeAttr(csrf)}"><h2>${l("sendTest")}</h2><p class="muted" style="margin-bottom:16px">${lang === "en" ? "Send a test notification to all enabled channels." : "向所有已启用的渠道发送一条测试通知。"}</p><button>${l("sendTest")}</button></form><div class="card"><h2>${l("notifyHistory")}</h2><p class="muted" style="font-size:13px;margin:0 0 12px">${lang === "en" ? "Duplicate noisy events are cooled down automatically. Status deduped means the event was recorded but not sent again." : "重复噪音事件会自动冷却去重。状态 deduped 表示事件已记录，但没有再次发送到消息渠道。"}</p><table><tr><th>${l("time")}</th><th>${l("event")}</th><th>${l("status")}</th><th>${l("content")}</th></tr>${historyRows || `<tr><td colspan="4" class="muted">${l("noHistory")}</td></tr>`}</table></div>`;
+  const has = v => String(v || "").trim() ? (lang === "en" ? "configured" : "已设置") : (lang === "en" ? "not set" : "未设置");
+  const keep = v => String(v || "").trim() ? (lang === "en" ? "Configured; leave blank to keep current value" : "已设置，留空则保持当前值") : (lang === "en" ? "Not configured; enter a value to set" : "未设置，填写后保存");
+  const clearLabel = lang === "en" ? "Clear saved value" : "清空已保存的值";
+  const secretInput = (name, placeholder, current, clearName) => `<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:4px 0 8px"><span class="muted" style="font-size:12px">${escapeHtml(has(current))}</span>${clearName ? `<label style="display:flex;align-items:center;gap:6px;margin:0;font-size:12px"><input type="checkbox" name="${escapeAttr(clearName)}" style="width:auto;margin:0"> ${escapeHtml(clearLabel)}</label>` : ""}</div><input name="${escapeAttr(name)}" type="password" value="" autocomplete="new-password" placeholder="${escapeAttr(placeholder || keep(current))}">`;
+  const sensitiveUrl = (name, placeholder, current, clearName) => `<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:4px 0 8px"><span class="muted" style="font-size:12px">${escapeHtml(has(current))}</span><label style="display:flex;align-items:center;gap:6px;margin:0;font-size:12px"><input type="checkbox" name="${escapeAttr(clearName)}" style="width:auto;margin:0"> ${escapeHtml(clearLabel)}</label></div><input name="${escapeAttr(name)}" type="password" value="" autocomplete="new-password" placeholder="${escapeAttr(placeholder || keep(current))}">`;
+  const eventBoxes = (prefix, cfg) => `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:8px;margin:8px 0 16px">${NOTIFICATION_EVENTS.filter(([key]) => key !== "test").map(([key, zh, en]) => `<label style="display:flex;align-items:center;gap:8px;margin:0;font-size:12px"><input type="checkbox" name="${prefix}_events" value="${key}" style="width:auto;margin:0" ${checked(!Array.isArray(cfg.events) || cfg.events.includes(key))}> ${escapeHtml(lang === "en" ? en : zh)}</label>`).join("")}</div>`;
+  const channelLabel = { telegram: "Telegram", feishu: lang === "en" ? "Feishu/Lark" : "飞书/Lark", dingtalk: lang === "en" ? "DingTalk" : "钉钉", email: "Email" };
+  const enabledBadge = v => `<span style="padding:3px 8px;border-radius:999px;font-size:12px;background:${v ? "rgba(34,197,94,.14);color:#86efac" : "rgba(148,163,184,.14);color:var(--muted)"}">${escapeHtml(v ? (lang === "en" ? "enabled" : "已启用") : (lang === "en" ? "disabled" : "未启用"))}</span>`;
+  const matrixRows = NOTIFICATION_CHANNELS.map(ch => {
+    const cfg = configsByChannel[ch] || {};
+    const outboundReady = ch === "telegram" ? !!(cfg.botToken && cfg.chatId) : ch === "email" ? !!(cfg.provider && (cfg.apiKey || cfg.webhookUrl)) : !!cfg.webhookUrl;
+    const signed = ch === "feishu" || ch === "dingtalk" ? !!cfg.secret : ch === "telegram" ? !!cfg.botToken : !!cfg.apiKey;
+    const events = Array.isArray(cfg.events) ? cfg.events.length : NOTIFICATION_EVENTS.length - 1;
+    return `<tr><td>${escapeHtml(channelLabel[ch])}</td><td>${enabledBadge(cfg.enabled)}</td><td>${outboundReady ? "✅" : "—"}</td><td>${signed ? "✅" : "—"}</td><td>${ch === "telegram" ? "✅" : "—"}</td><td>${events}</td><td><form method="POST" action="/${escapeAttr(token)}/api/notifications/test${lang === "en" ? "?lang=en" : ""}"><input type="hidden" name="csrf" value="${escapeAttr(csrf)}"><input type="hidden" name="channel" value="${escapeAttr(ch)}"><button style="padding:8px 12px;font-size:12px">${lang === "en" ? "Test" : "测试"}</button></form></td></tr>`;
+  }).join("");
+  const body = `<div class="card"><h2>${lang === "en" ? "Channel Capability Matrix" : "渠道能力矩阵"}</h2><table><tr><th>${lang === "en" ? "Channel" : "渠道"}</th><th>${l("status")}</th><th>${lang === "en" ? "Outbound" : "出站通知"}</th><th>${lang === "en" ? "Signed / Secret" : "加签/密钥"}</th><th>${lang === "en" ? "Bot commands" : "Bot 命令"}</th><th>${lang === "en" ? "Events" : "订阅事件"}</th><th>${lang === "en" ? "Test" : "测试"}</th></tr>${matrixRows}</table></div><form class="card" method="POST" action="/${escapeAttr(token)}/api/notifications/save${lang === "en" ? "?lang=en" : ""}"><input type="hidden" name="csrf" value="${escapeAttr(csrf)}"><h2>${l("telegram")}</h2><label style="display:flex;align-items:center;gap:10px;cursor:pointer"><input type="checkbox" name="telegram_enabled" style="width:auto;margin:0" ${checked(telegram.enabled)}> ${l("enabled")}</label><label>${l("botToken")}</label>${secretInput("telegram_botToken", "1234567890:ABCDEF...", telegram.botToken, "telegram_botToken_clear")}<label>${l("chatId")}</label><input name="telegram_chatId" value="${escapeAttr(telegram.chatId || "")}" placeholder="123456789"><label>${lang === "en" ? "Subscribed events" : "订阅事件"}</label>${eventBoxes("telegram", telegram)}<h2>${l("feishu")}</h2><label style="display:flex;align-items:center;gap:10px;cursor:pointer"><input type="checkbox" name="feishu_enabled" style="width:auto;margin:0" ${checked(feishu.enabled)}> ${l("enabled")}</label><label>${l("webhookUrl")}</label>${sensitiveUrl("feishu_webhookUrl", "https://open.feishu.cn/open-apis/bot/v2/hook/...", feishu.webhookUrl, "feishu_webhookUrl_clear")}<label>${l("secret")}</label>${secretInput("feishu_secret", lang === "en" ? "Feishu/Lark bot signing secret" : "飞书/海外 Lark 机器人加签 Secret", feishu.secret, "feishu_secret_clear")}<label>${lang === "en" ? "Subscribed events" : "订阅事件"}</label>${eventBoxes("feishu", feishu)}<h2>${l("dingtalk")}</h2><label style="display:flex;align-items:center;gap:10px;cursor:pointer"><input type="checkbox" name="dingtalk_enabled" style="width:auto;margin:0" ${checked(dingtalk.enabled)}> ${l("enabled")}</label><label>${l("webhookUrl")}</label>${sensitiveUrl("dingtalk_webhookUrl", "https://oapi.dingtalk.com/robot/send?access_token=...", dingtalk.webhookUrl, "dingtalk_webhookUrl_clear")}<label>${l("secret")}</label>${secretInput("dingtalk_secret", "SECxxxx...", dingtalk.secret, "dingtalk_secret_clear")}<label>${lang === "en" ? "Subscribed events" : "订阅事件"}</label>${eventBoxes("dingtalk", dingtalk)}<h2>${l("email")}</h2><label style="display:flex;align-items:center;gap:10px;cursor:pointer"><input type="checkbox" name="email_enabled" style="width:auto;margin:0" ${checked(email.enabled)}> ${l("enabled")}</label><label>${l("provider")}</label><select name="email_provider"><option value="resend" ${selected(email.provider, "resend")}>Resend</option><option value="sendgrid" ${selected(email.provider, "sendgrid")}>SendGrid</option><option value="webhook" ${selected(email.provider, "webhook")}>${lang === "en" ? "Custom Webhook" : "自定义 Webhook"}</option></select><label>${l("apiKey")}</label>${secretInput("email_apiKey", "re_xxx / SG.xxx", email.apiKey, "email_apiKey_clear")}<label>${l("from")}</label><input name="email_from" value="${escapeAttr(email.from || "")}" placeholder="noreply@example.com"><label>${l("to")}</label><input name="email_to" value="${escapeAttr(email.to || "")}" placeholder="admin@example.com"><label>Webhook URL（provider=webhook）</label>${sensitiveUrl("email_webhookUrl", "https://example.com/webhook", email.webhookUrl, "email_webhookUrl_clear")}<label>${lang === "en" ? "Subscribed events" : "订阅事件"}</label>${eventBoxes("email", email)}<p class="muted" style="font-size:13px;margin:0 0 16px">${lang === "en" ? "Tokens, webhook URLs, API keys, and signing secrets are not shown after saving. Leave blank to keep the saved value." : "Token、Webhook URL、API Key 和加签 Secret 保存后不再回显；留空会保留已保存的值。"}</p><div style="display:flex;gap:12px;margin-top:8px;flex-wrap:wrap"><button>${l("saveNotifyConfig")}</button></div></form><form class="card" method="POST" action="/${escapeAttr(token)}/api/notifications/test${lang === "en" ? "?lang=en" : ""}"><input type="hidden" name="csrf" value="${escapeAttr(csrf)}"><h2>${l("sendTest")}</h2><p class="muted" style="margin-bottom:16px">${lang === "en" ? "Send a test notification to all enabled channels, or use the matrix above to test one channel." : "向所有已启用的渠道发送测试通知，也可以在上方矩阵中单独测试某个渠道。"}</p><button>${l("sendTest")}</button></form><div class="card"><h2>${l("notifyHistory")}</h2><p class="muted" style="font-size:13px;margin:0 0 12px">${lang === "en" ? "Duplicate noisy events are cooled down automatically. Status deduped means the event was recorded but not sent again." : "重复噪音事件会自动冷却去重。状态 deduped 表示事件已记录，但没有再次发送到消息渠道。"}</p><table><tr><th>${l("time")}</th><th>${l("event")}</th><th>${l("status")}</th><th>${l("content")}</th></tr>${historyRows || `<tr><td colspan="4" class="muted">${l("noHistory")}</td></tr>`}</table></div>`;
   return renderAdminLayout({ token, active: "notifications", title: l("notifications"), body, csrfToken: csrf, flash, favicon: env.SITE_FAVICON, lang, request });
 }
 
@@ -2827,13 +2997,21 @@ async function handleAdminApi(request, env, ctx, token, session) {
     const rows = await env.DB.prepare("SELECT id FROM changelog ORDER BY id DESC").all();
     if (rows.results && rows.results[uIdx]) await env.DB.prepare("DELETE FROM changelog WHERE id = ?").bind(rows.results[uIdx].id).run();
   } else if (path.endsWith("/api/notifications/save")) {
-    await setEncryptedJson(env.DB, "notify:telegram", { enabled: form.get("telegram_enabled") === "on", botToken: String(form.get("telegram_botToken") || ""), chatId: String(form.get("telegram_chatId") || "") }, env.ADMIN_PASSWORD, env);
-    await setEncryptedJson(env.DB, "notify:feishu", { enabled: form.get("feishu_enabled") === "on", webhookUrl: safeUrl(form.get("feishu_webhookUrl"), "") }, env.ADMIN_PASSWORD, env);
-    await setEncryptedJson(env.DB, "notify:dingtalk", { enabled: form.get("dingtalk_enabled") === "on", webhookUrl: safeUrl(form.get("dingtalk_webhookUrl"), ""), secret: String(form.get("dingtalk_secret") || "") }, env.ADMIN_PASSWORD, env);
-    await setEncryptedJson(env.DB, "notify:email", { enabled: form.get("email_enabled") === "on", provider: String(form.get("email_provider") || "resend"), apiKey: String(form.get("email_apiKey") || ""), from: String(form.get("email_from") || ""), to: String(form.get("email_to") || ""), webhookUrl: safeUrl(form.get("email_webhookUrl"), "") }, env.ADMIN_PASSWORD, env);
+    const [oldTelegram, oldFeishu, oldDingTalk, oldEmail] = await Promise.all([
+      getEncryptedJson(env.DB, "notify:telegram", env.ADMIN_PASSWORD, {}, env),
+      getEncryptedJson(env.DB, "notify:feishu", env.ADMIN_PASSWORD, {}, env),
+      getEncryptedJson(env.DB, "notify:dingtalk", env.ADMIN_PASSWORD, {}, env),
+      getEncryptedJson(env.DB, "notify:email", env.ADMIN_PASSWORD, {}, env),
+    ]);
+    await setEncryptedJson(env.DB, "notify:telegram", { enabled: form.get("telegram_enabled") === "on", botToken: keepOrUpdateSecret(form, "telegram_botToken", oldTelegram.botToken), chatId: String(form.get("telegram_chatId") || ""), events: readCheckedValues(form, "telegram_events") }, env.ADMIN_PASSWORD, env);
+    await setEncryptedJson(env.DB, "notify:feishu", { enabled: form.get("feishu_enabled") === "on", webhookUrl: keepOrUpdateUrl(form, "feishu_webhookUrl", oldFeishu.webhookUrl, "feishu"), secret: keepOrUpdateSecret(form, "feishu_secret", oldFeishu.secret), events: readCheckedValues(form, "feishu_events") }, env.ADMIN_PASSWORD, env);
+    await setEncryptedJson(env.DB, "notify:dingtalk", { enabled: form.get("dingtalk_enabled") === "on", webhookUrl: keepOrUpdateUrl(form, "dingtalk_webhookUrl", oldDingTalk.webhookUrl, "dingtalk"), secret: keepOrUpdateSecret(form, "dingtalk_secret", oldDingTalk.secret), events: readCheckedValues(form, "dingtalk_events") }, env.ADMIN_PASSWORD, env);
+    await setEncryptedJson(env.DB, "notify:email", { enabled: form.get("email_enabled") === "on", provider: String(form.get("email_provider") || "resend"), apiKey: keepOrUpdateSecret(form, "email_apiKey", oldEmail.apiKey), from: String(form.get("email_from") || ""), to: String(form.get("email_to") || ""), webhookUrl: keepOrUpdateUrl(form, "email_webhookUrl", oldEmail.webhookUrl, "webhook"), events: readCheckedValues(form, "email_events") }, env.ADMIN_PASSWORD, env);
   } else if (path.endsWith("/api/notifications/test")) {
-    ctx.waitUntil(sendNotification("test", { time: nowIso(), message: "Multi-Source Image Host notification test" }, env));
-    msg = "测试通知已发送（如渠道已启用）";
+    const channel = String(form.get("channel") || "").trim();
+    const channels = NOTIFICATION_CHANNELS.includes(channel) ? [channel] : null;
+    await sendNotification("test", { time: nowIso(), message: "Multi-Source Image Host notification test", target: channel || "all" }, env, { channels, force: true });
+    msg = channel ? `测试通知已发送到 ${channel}` : "测试通知已发送（如渠道已启用）";
   } else if (path.endsWith("/api/account/username")) {
     const newUser = String(form.get("username") || "admin").trim() || "admin";
     await d1SetConfig(env, KV.CONFIG_ADMIN_USERNAME, newUser);
@@ -2917,50 +3095,46 @@ function handleOptions() {
   return new Response(null, { headers: { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET,POST,OPTIONS", "Access-Control-Allow-Headers": "content-type" } });
 }
 
+async function buildBotCommandReply(text, request, env, ctx) {
+  const cmd = String(text || "").trim().split(" ")[0].split("@")[0];
+  if (cmd === "/admin" || cmd === "/today" || cmd === "/path") {
+    const daily = await getDailyAdminPath(env.DB, env, ctx, request);
+    const origin = getPublicOrigin(request, env);
+    return `🔑 今日管理入口\n${buildAdminUrl(origin, daily)}\n有效期至 ${tomorrowCstDateText()} 00:00 CST`;
+  }
+  if (cmd === "/status" || cmd === "/quota") {
+    const rows = await getQuotaRows(env.DB, env);
+    return "📊 API 配额\n" + rows.map(q => `${q.source}: ${q.used ?? "-"}/${q.limit ?? "-"} (${q.remaining ?? "-"} 剩余)`).join("\n");
+  }
+  if (cmd === "/reset") {
+    const totpState = await getTotpState(env.DB, env.ADMIN_PASSWORD, env);
+    if (!totpState.enabled) return "❌ TOTP 未启用，无法通过 Bot 重置入口。请直接登录后台操作。";
+    const parts = String(text || "").trim().split(/\s+/);
+    const code = parts[1] || "";
+    if (!/^\d{6}$/.test(code)) return "⚠️ 用法：/reset 123456\n请输入 6 位 TOTP 验证码以重置当日管理入口。";
+    if (!await verifyTotp(code, totpState.secret)) return "❌ TOTP 验证码错误，请检查后重试。";
+    const newPath = await rotateAdminPathAfterFirstLogin(env.DB, env, ctx, request);
+    const origin = getPublicOrigin(request, env);
+    return `✅ 管理入口已重置\n🔑 新入口：${buildAdminUrl(origin, newPath)}\n有效期至 ${tomorrowCstDateText()} 00:00 CST`;
+  }
+  if (cmd === "/help" || cmd === "/start") {
+    return "🤖 OmniWall Bot 命令\n/admin — 今日管理入口\n/status — API 配额状态\n/reset 123456 — 重置入口（需 TOTP 验证码）\n/help — 显示此帮助";
+  }
+  return "";
+}
+
 async function handleTelegramWebhook(request, env, ctx) {
   try {
     const update = await request.json();
     let msg = update.message;
     if (!msg && update.edited_message) msg = update.edited_message;
     if (!msg || !msg.text) return jsonResponse({ ok: true });
-    const text = String(msg.text).trim();
     const chatId = msg.chat?.id;
     const tgConfig = await getEncryptedJson(env.DB, "notify:telegram", env.ADMIN_PASSWORD, {}, env);
     if (!tgConfig.enabled || !tgConfig.botToken || !chatId) return jsonResponse({ ok: true });
     // 只回复已配置的 Chat ID
     if (String(tgConfig.chatId) !== String(chatId)) return jsonResponse({ ok: true });
-    const daily = await getDailyAdminPath(env.DB, env, ctx);
-    const origin = new URL(request.url).origin;
-    // 计算精确过期时间（次日 00:00 CST）
-    const tomorrowCst = new Date(Date.now() + 8 * 60 * 60 * 1000 + 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
-    let reply = "";
-    // 使用 startsWith 兼容群组中 /command@botname 格式
-    const cmd = text.split(" ")[0].split("@")[0];
-    if (cmd === "/admin" || cmd === "/today" || cmd === "/path") {
-      reply = `🔑 今日管理入口\n${origin}/${daily}/dashboard\n有效期至 ${tomorrowCst} 00:00 CST`;
-    } else if (cmd === "/status" || cmd === "/quota") {
-      const rows = await getQuotaRows(env.DB, env);
-      reply = "📊 API 配额\n" + rows.map(q => `${q.source}: ${q.used ?? "-"}/${q.limit ?? "-"} (${q.remaining ?? "-"} 剩余)`).join("\n");
-    } else if (cmd === "/reset") {
-      const totpState = await getTotpState(env.DB, env.ADMIN_PASSWORD, env);
-      if (!totpState.enabled) {
-        reply = "❌ TOTP 未启用，无法通过 Bot 重置入口。请直接登录后台操作。";
-      } else {
-        const parts = text.trim().split(/\s+/);
-        const code = parts[1] || "";
-        if (!/^\d{6}$/.test(code)) {
-          reply = "⚠️ 用法：/reset 123456\n请输入 6 位 TOTP 验证码以重置当日管理入口。";
-        } else if (!await verifyTotp(code, totpState.secret)) {
-          reply = "❌ TOTP 验证码错误，请检查后重试。";
-        } else {
-          const newPath = await rotateAdminPathAfterFirstLogin(env.DB, env, ctx);
-          const newTomorrowCst = new Date(Date.now() + 8 * 60 * 60 * 1000 + 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
-          reply = `✅ 管理入口已重置\n🔑 新入口：${origin}/${newPath}/dashboard\n有效期至 ${newTomorrowCst} 00:00 CST`;
-        }
-      }
-    } else if (cmd === "/help" || cmd === "/start") {
-      reply = "🤖 OmniWall Bot 命令\n/admin — 今日管理入口\n/status — API 配额状态\n/reset 123456 — 重置入口（需 TOTP 验证码）\n/help — 显示此帮助";
-    }
+    const reply = await buildBotCommandReply(String(msg.text).trim(), request, env, ctx);
     if (reply) {
       ctx.waitUntil(fetch(`https://api.telegram.org/bot${tgConfig.botToken}/sendMessage`, {
         method: "POST",
